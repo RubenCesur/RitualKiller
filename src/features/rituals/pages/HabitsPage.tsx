@@ -1,0 +1,416 @@
+import React, { useState, lazy, Suspense } from "react";
+import { Frequency, Ritual, RitualLog } from "@/types";
+import { Plus, PenTool, Sparkles, BookOpen, Check } from "lucide-react";
+import { generateRitualSuggestions } from "@/utils/aiRitualGenerator";
+import RitualItem from "@/components/rituals/RitualCard";
+import Loading from "@/components/animations/Loading";
+import { ritualService } from "@/services/api/ritualService";
+import { useAuthStore } from "@/features/auth/stores/useAuthStore";
+import { useRitualStore } from "@/features/rituals/stores/useRitualStore";
+import { useLoaderData } from "react-router-dom";
+
+// Loader para React Router v7
+export const habitsLoader = async () => {
+  const user = useAuthStore.getState().user;
+  if (!user) return [];
+  return ritualService.getRituals(user.id);
+};
+
+// Carga diferenciada (lazy loading) de la biblioteca de rituales para optimizar rendimiento
+const RitualLibrary = lazy(() => import("@/components/rituals/RitualLibrary"));
+
+const HabitsPage = () => {
+  // Datos cargados por el loader
+  const loadedRituals = useLoaderData() as Ritual[];
+
+  // Obtiene el estado global de los stores
+  const user = useAuthStore((state) => state.user);
+  const setUser = useAuthStore((state) => state.setUser);
+  const { rituals, setRituals, logs, addRitual, removeRitual, toggleRitual } =
+    useRitualStore();
+
+  if (!user) return null;
+
+  // Si hay datos cargados y el store está vacío, sincronizar
+  React.useEffect(() => {
+    if (loadedRituals?.length > 0 && rituals.length === 0) {
+      setRituals(loadedRituals);
+    }
+  }, [loadedRituals, rituals.length, setRituals]);
+
+  // Create a local non-nullable reference for TS narrowing
+  const currentUser = user;
+
+  // Controladores y estados locales del componente
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [goalInput, setGoalInput] = useState("");
+  const [showCreator, setShowCreator] = useState(false);
+  const [createMode, setCreateMode] = useState<"ai" | "manual" | "library">(
+    "manual",
+  );
+  const [showLibrary, setShowLibrary] = useState(false);
+  const [manualForm, setManualForm] = useState({
+    title: "",
+    description: "",
+    difficulty: "novice" as "novice" | "adept" | "master",
+    frequency: "daily" as "daily" | "weekly",
+    essenceReward: 10,
+  });
+
+  // Cadena con la fecha de hoy en formato AAAA-MM-DD
+  const todayStr = new Date().toISOString().split("T")[0] || "";
+
+  // Auto-calculate essence based on difficulty and frequency
+  React.useEffect(() => {
+    // Only update if not manually edited? Or always? Assuming always for auto-fill helper.
+    // If we want to allow manual override, we might need a flag, but for now enforcing rules is safer.
+    // Or we can check if it matches previous calculation.
+    // Let's just always update it when deps change.
+    if (showCreator && createMode === "manual") {
+      const base =
+        manualForm.difficulty === "master"
+          ? 50
+          : manualForm.difficulty === "adept"
+            ? 25
+            : 10;
+      const multiplier = manualForm.frequency === "weekly" ? 3 : 1;
+      setManualForm((prev) => ({ ...prev, essenceReward: base * multiplier }));
+    }
+  }, [manualForm.difficulty, manualForm.frequency, showCreator, createMode]);
+
+  /**
+   * Marca o desmarca la finalización de un ritual para el día actual.
+   * Gestiona tanto la lógica de completar, como deshacer la acción, actualizando los estados necesarios.
+   */
+  const toggleCompletion = (ritual: Ritual) => {
+    const { essenceChange, success } = toggleRitual(ritual.id, todayStr);
+
+    if (success) {
+      setUser({
+        ...currentUser,
+        essence: Math.max(0, currentUser.essence + essenceChange),
+      });
+    }
+  };
+
+  /**
+   * Crea un nuevo ritual basado en modo IA o manual.
+   * - En modo IA invoca la función generadora de sugerencias.
+   * - En modo manual toma los valores del formulario.
+   */
+  const handleCreateRitual = async (e: React.FormEvent) => {
+    e.preventDefault();
+
+    if (createMode === "ai") {
+      if (!goalInput) return;
+      setIsGenerating(true);
+      const suggestions = await generateRitualSuggestions(goalInput);
+
+      if (suggestions.length > 0) {
+        const newRituals: Ritual[] = suggestions.map((s: any, idx: number) => ({
+          id: Date.now().toString() + idx,
+          user_id: currentUser.id,
+          title: s.title,
+          description: s.description,
+          difficulty: s.difficulty,
+          frequency: "daily" as Frequency,
+          essenceReward:
+            s.difficulty === "master" ? 50 : s.difficulty === "adept" ? 25 : 10,
+          streak: 0,
+          created_at: new Date().toISOString(),
+        }));
+
+        // Add all suggested rituals
+        newRituals.forEach((r) => addRitual(r));
+
+        setGoalInput("");
+        setShowCreator(false);
+      }
+      setIsGenerating(false);
+    } else {
+      // Modo manual
+      if (!manualForm.title) return;
+      const newRitual: Ritual = {
+        id: Date.now().toString(),
+        user_id: currentUser.id,
+        title: manualForm.title,
+        description: manualForm.description,
+        difficulty: manualForm.difficulty,
+        frequency: manualForm.frequency,
+        essenceReward: Number(manualForm.essenceReward), //Cambiar esto por esencia determinada dependiendo de la dificultad y frecuencia
+        streak: 0,
+        created_at: new Date().toISOString(),
+      };
+      addRitual(newRitual);
+      setManualForm({
+        title: "",
+        description: "",
+        difficulty: "novice",
+        frequency: "daily",
+        essenceReward: 10,
+      });
+      setShowCreator(false);
+    }
+  };
+
+  // Elimina un ritual por su ID
+  const deleteRitual = (id: string) => {
+    removeRitual(id);
+  };
+
+  return (
+    <div className="max-w-3xl mx-auto space-y-8">
+      <div className="flex justify-between items-center mb-4">
+        <h2 className="text-3xl font-display font-bold">Grimoire</h2>
+        <div className="flex gap-2">
+          <button
+            onClick={() => {
+              setShowLibrary(!showLibrary);
+              setShowCreator(false);
+            }}
+            className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 text-sm transition-colors border border-zinc-700"
+          >
+            <BookOpen size={16} />
+            Library
+          </button>
+          <button
+            onClick={() => {
+              setShowCreator(!showCreator);
+              setShowLibrary(false);
+            }}
+            className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 text-sm transition-colors border border-zinc-700"
+          >
+            {showCreator ? "Close" : "New Ritual"} <Plus size={16} />
+          </button>
+        </div>
+      </div>
+
+      {/* Mostrar biblioteca de rituales si está activa */}
+      {showLibrary && (
+        <div className="mb-8">
+          <Suspense fallback={<Loading />}>
+            <RitualLibrary
+              onImport={(ritual) => {
+                addRitual(ritual);
+                setShowLibrary(false);
+              }}
+            />
+          </Suspense>
+        </div>
+      )}
+
+      {/* Formulario para crear ritual nuevo (manual o IA) */}
+      {showCreator && (
+        <div className="bg-zinc-900 p-6 rounded-xl border border-zinc-800 shadow-xl animate-fade-in-down">
+          <div className="flex gap-4 mb-6 border-b border-zinc-800 pb-4">
+            <button
+              onClick={() => setCreateMode("manual")}
+              className={`flex items-center gap-2 text-sm font-bold uppercase tracking-wider pb-1 ${
+                createMode === "manual"
+                  ? "text-ritual-accent border-b-2 border-ritual-accent"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              <PenTool size={14} /> Entrada Manual
+            </button>
+            <button
+              onClick={() => setCreateMode("ai")}
+              className={`flex items-center gap-2 text-sm font-bold uppercase tracking-wider pb-1 ${
+                createMode === "ai"
+                  ? "text-ritual-accent border-b-2 border-ritual-accent"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              <Sparkles size={14} /> Invocador IA
+            </button>
+          </div>
+
+          <form onSubmit={handleCreateRitual} className="space-y-4">
+            {createMode === "ai" ? (
+              <>
+                <p className="text-zinc-400 text-sm mb-2">
+                  Express your desire (e.g: "Be physically unstoppable" or "Learn
+                  a programar"). The system will prescribe your suffering.
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={goalInput}
+                    onChange={(e) => setGoalInput(e.target.value)}
+                    placeholder="What do you seek?"
+                    className="flex-1 bg-black border border-zinc-700 rounded-lg px-4 py-3 text-white focus:border-ritual-accent outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isGenerating}
+                    className="bg-ritual-accent text-black font-bold px-6 py-3 rounded-lg hover:bg-emerald-400 disabled:opacity-50 transition-colors"
+                  >
+                    {isGenerating ? "Invoking..." : "Invoke"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="space-y-4">
+                <div>
+                  <label className="text-xs text-zinc-500 uppercase font-bold block mb-1">
+                    Ritual Title
+                  </label>
+                  <input
+                    type="text"
+                    value={manualForm.title}
+                    onChange={(e) =>
+                      setManualForm({ ...manualForm, title: e.target.value })
+                    }
+                    placeholder="e.g: Morning Run"
+                    className="w-full bg-black border border-zinc-700 rounded-lg px-4 py-2 text-white focus:border-ritual-accent outline-none"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-zinc-500 uppercase font-bold block mb-1">
+                    Description
+                  </label>
+                  <input
+                    type="text"
+                    value={manualForm.description}
+                    onChange={(e) =>
+                      setManualForm({
+                        ...manualForm,
+                        description: e.target.value,
+                      })
+                    }
+                    placeholder="Specific conditions to complete..."
+                    className="w-full bg-black border border-zinc-700 rounded-lg px-4 py-2 text-white focus:border-ritual-accent outline-none"
+                  />
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div>
+                    <label className="text-xs text-zinc-500 uppercase font-bold block mb-1">
+                      Difficulty
+                    </label>
+                    <select
+                      value={manualForm.difficulty}
+                      onChange={(e) =>
+                        setManualForm({
+                          ...manualForm,
+                          difficulty: e.target.value as any,
+                        })
+                      }
+                      className="w-full bg-black border border-zinc-700 rounded-lg px-4 py-2 text-white focus:border-ritual-accent outline-none appearance-none"
+                    >
+                      <option value="novice">Novice</option>
+                      <option value="adept">Adept</option>
+                      <option value="master">Master</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-xs text-zinc-500 uppercase font-bold block mb-1">
+                      Frequency
+                    </label>
+                    <select className="w-full bg-black border border-zinc-700 rounded-lg px-4 py-2 text-white focus:border-ritual-accent outline-none appearance-none">
+                      <option value="daily">Daily</option>
+                      <option value="weekly">Weekly</option>
+                    </select>
+                  </div>
+                  {/* Essence input removed or read-only if auto-calculated? keeping it editable but auto-updates */}
+                  <div>
+                    <label className="text-xs text-zinc-500 uppercase font-bold block mb-1">
+                      Essence Reward
+                    </label>
+                    <input
+                      type="number"
+                      value={manualForm.essenceReward}
+                      onChange={(e) =>
+                        setManualForm({
+                          ...manualForm,
+                          essenceReward: Number(e.target.value),
+                        })
+                      }
+                      className="w-full bg-black border border-zinc-700 rounded-lg px-4 py-2 text-white focus:border-ritual-accent outline-none"
+                    />
+                  </div>
+                </div>
+                {/* Auto-calculate essence effect */}
+
+                <div className="flex justify-end pt-2">
+                  <button
+                    type="submit"
+                    className="bg-white text-black font-bold px-6 py-2 rounded-lg hover:bg-zinc-200 transition-colors"
+                  >
+                    Create Ritual
+                  </button>
+                </div>
+              </div>
+            )}
+          </form>
+        </div>
+      )}
+
+      {/* Renderiza los rituales creados por el usuario, o muestra mensaje si no existen */}
+      {/* Ritual Lists */}
+      <div className="space-y-8">
+        {/* Pending Rituals */}
+        <div>
+          <h3 className="text-xl font-bold text-white mb-4 flex items-center gap-2">
+            <Sparkles size={20} className="text-ritual-accent" />
+            Pending
+          </h3>
+          <div className="space-y-3">
+            {rituals.filter(
+              (r) =>
+                !logs.some((l) => l.ritualId === r.id && l.date === todayStr),
+            ).length === 0 && (
+              <div className="text-zinc-600 italic p-4 border border-dashed border-zinc-800 rounded-lg">
+                No pending sacrifices.
+              </div>
+            )}
+            {rituals
+              .filter(
+                (r) =>
+                  !logs.some((l) => l.ritualId === r.id && l.date === todayStr),
+              )
+              .map((ritual) => (
+                <RitualItem
+                  key={ritual.id}
+                  ritual={ritual}
+                  isDone={false}
+                  onToggle={toggleCompletion}
+                  onDelete={deleteRitual}
+                />
+              ))}
+          </div>
+        </div>
+
+        {/* Completed Rituals */}
+        {rituals.some((r) =>
+          logs.some((l) => l.ritualId === r.id && l.date === todayStr),
+        ) && (
+          <div className="opacity-60 grayscale-[50%] hover:grayscale-0 transition-all duration-500">
+            <h3 className="text-xl font-bold text-zinc-400 mb-4 flex items-center gap-2">
+              <Check size={20} />
+              Completed
+            </h3>
+            <div className="space-y-3">
+              {rituals
+                .filter((r) =>
+                  logs.some((l) => l.ritualId === r.id && l.date === todayStr),
+                )
+                .map((ritual) => (
+                  <RitualItem
+                    key={ritual.id}
+                    ritual={ritual}
+                    isDone={true}
+                    onToggle={toggleCompletion}
+                    onDelete={deleteRitual}
+                    disabled={true} // Add this prop to RitualItem
+                  />
+                ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default HabitsPage;
